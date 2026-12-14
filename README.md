@@ -1,7 +1,4 @@
-
 # Holographic Display
-
-Official implementation of the Nature Communications paper:
 
 > **End-to-end design for full-color and large field-of-view computational holographic displays**
 > Yongdong Wang, Tong Yang, Dewen Cheng, Yongtian Wang
