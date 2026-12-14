@@ -1,221 +1,96 @@
-"""
-Wave propagation utilities for holographic display.
-
-Provides angular spectrum method (ASM) for wave propagation
-in homogeneous medium, with support for:
-- Forward / backward propagation
-- Linear and circular convolution
-- Band-limited ASM for large propagation distances
-- Fresnel diffraction (optional)
-"""
-
+import torch
 import numpy as np
 
+def propagation_ASM(input_field, prop_dist, wavelength, pixel_size, device='cpu', linear_conv=True):
+    """Propagate the input field using angular spectrum method.
 
-# ============================================================================
-# Main propagation functions
-# ============================================================================
+    Args:
+        input_field: Input complex field, shape (..., H, W) or (H, W)
+        prop_dist: Propagation distance (m)
+        wavelength: Wavelength (m)
+        pixel_size: Pixel size (m)
+        device: Device to use ('cpu' or 'cuda')
+        linear_conv: Whether to use linear convolution (zero-padding)
 
-def propagation_ASM(U_in, wavelength, dx, dz, dx_in=None, linear_conv=True, band_limit=False, param=None):
+    Returns:
+        torch.Tensor: Propagated field with same shape as input
     """
-    Propagate field using Angular Spectrum Method.
-
-    Parameters
-    ----------
-    U_in : ndarray
-        Input field (complex), shape (H, W).
-    wavelength : float
-        Wavelength in meters.
-    dx : float or tuple
-        Pixel pitch in meters. If scalar, assumes dx == dy.
-        If tuple, (dx, dy).
-    dz : float
-        Propagation distance in meters. Positive = forward.
-    dx_in : float or tuple, optional
-        Input pixel pitch if different from output. Default: same as dx.
-    linear_conv : bool
-        If True, zero-pad to achieve linear convolution (avoids wrap-around).
-    band_limit : bool
-        If True, apply band-limiting to transfer function (Matsushima et al.).
-    param : float, optional
-        Band-limit parameter. If None, auto-computed.
-
-    Returns
-    -------
-    U_out : ndarray
-        Propagated field, same shape as U_in (or padded shape cropped back).
-    """
-    if np.isscalar(dx):
-        dx_out = dy_out = dx
+    # Move to device
+    field = input_field.to(device)
+    if field.dim() == 2:
+        field = field.unsqueeze(0).unsqueeze(0)
+        squeeze_output = True
     else:
-        dx_out, dy_out = dx
-    if dx_in is None:
-        dx_in_ = dx_out
-        dy_in_ = dy_out
-    elif np.isscalar(dx_in):
-        dx_in_ = dy_in_ = dx_in
-    else:
-        dx_in_, dy_in_ = dx_in
+        squeeze_output = False
 
-    # Band-limited ASM requires same input/output sampling
-    if band_limit:
-        # Use output sampling for simplicity; assume dx_in == dx_out
-        H = band_limit_ASM(U_in, wavelength, dx_out, dz, param=param)
-        return H
+    # Get dimensions
+    batch, channel, H_in, W_in = field.shape
 
+    # Determine padding
     if linear_conv:
-        # Zero-pad input to double size for linear convolution
-        H_in, W_in = U_in.shape
-        H_pad, W_pad = 2 * H_in, 2 * W_in
-        U_pad = np.zeros((H_pad, W_pad), dtype=complex)
-        U_pad[:H_in, :W_in] = U_in
-        # Transfer function on padded grid with output sampling
-        # (input sampling assumed equal for padded region)
-        U_fft = np.fft.fft2(U_pad)
-        fx = np.fft.fftfreq(W_pad, d=dx_out)
-        fy = np.fft.fftfreq(H_pad, d=dy_out)
-        FX, FY = np.meshgrid(fx, fy)
-        f2 = FX**2 + FY**2
-        k = 2 * np.pi / wavelength
-        arg = 1.0 - (wavelength**2) * f2
-        # Handle evanescent waves: arg < 0 -> imaginary propagation (decaying)
-        H_tf = np.exp(1j * k * dz * np.sqrt(arg.astype(complex)))
-        U_out_pad = np.fft.ifft2(U_fft * H_tf)
-        return U_out_pad[:H_in, :W_in]
+        H_pad = 2 * H_in
+        W_pad = 2 * W_in
     else:
-        # Circular convolution (no padding)
-        H_in, W_in = U_in.shape
-        U_fft = np.fft.fft2(U_in)
-        fx = np.fft.fftfreq(W_in, d=dx_out)
-        fy = np.fft.fftfreq(H_in, d=dy_out)
-        FX, FY = np.meshgrid(fx, fy)
-        f2 = FX**2 + FY**2
-        k = 2 * np.pi / wavelength
-        arg = 1.0 - (wavelength**2) * f2
-        H_tf = np.exp(1j * k * dz * np.sqrt(arg.astype(complex)))
-        return np.fft.ifft2(U_fft * H_tf)
+        H_pad, W_pad = H_in, W_in
 
-
-def band_limit_ASM(U_in, wavelength, dx, dz, param=None):
-    """
-    Band-limited Angular Spectrum Method (Matsushima et al., 2009).
-
-    Prevents aliasing for large propagation distances by limiting
-    the spatial frequency bandwidth of the transfer function.
-
-    Parameters
-    ----------
-    U_in : ndarray
-        Input field (H, W).
-    wavelength : float
-        Wavelength in meters.
-    dx : float
-        Pixel pitch (assumed square).
-    dz : float
-        Propagation distance in meters.
-    param : float, optional
-        Band-limit factor. Default auto: min(1, ... ) based on geometry.
-
-    Returns
-    -------
-    U_out : ndarray
-    """
-    if np.isscalar(dx):
-        dx_ = dy_ = dx
+    # Pad input field (zero padding at end)
+    if linear_conv:
+        padded_field = torch.zeros(batch, channel, H_pad, W_pad, dtype=field.dtype, device=device)
+        padded_field[:, :, :H_in, :W_in] = field
     else:
-        dx_, dy_ = dx
-    H_in, W_in = U_in.shape
-    # Frequency grids
-    fx = np.fft.fftfreq(W_in, d=dx_)
-    fy = np.fft.fftfreq(H_in, d=dy_)
-    FX, FY = np.meshgrid(fx, fy)
-    f2 = FX**2 + FY**2
-    # Band limit: fx_max = 1 / (wavelength * sqrt((dz/(W*dx))^2 + 1)) etc.
-    # Simplified Matsushima criterion:
-    #   fx_limit = 1 / (lam * sqrt(1 + (dz/(W*dx))^2))
-    #   fy_limit = 1 / (lam * sqrt(1 + (dz/(H*dy))^2))
-    if param is None:
-        fx_lim = 1.0 / (wavelength * np.sqrt(1 + (dz / (W_in * dx_))**2))
-        fy_lim = 1.0 / (wavelength * np.sqrt(1 + (dz / (H_in * dy_))**2))
-    else:
-        fx_lim = fy_lim = param
-    # Band-limit mask (rectangular)
-    mask = (np.abs(FX) <= fx_lim) & (np.abs(FY) <= fy_lim)
+        padded_field = field
+
+    # FFT
+    field_fft = torch.fft.fft2(padded_field)
+
+    # Frequency coordinates
+    fx = torch.fft.fftfreq(W_pad, d=pixel_size, device=device)
+    fy = torch.fft.fftfreq(H_pad, d=pixel_size, device=device)
+    FX, FY = torch.meshgrid(fx, fy, indexing='xy')
+
+    # Transfer function
     k = 2 * np.pi / wavelength
-    arg = 1.0 - (wavelength**2) * f2
-    H_tf = np.exp(1j * k * dz * np.sqrt(arg.astype(complex)))
-    H_tf = H_tf * mask
-    U_fft = np.fft.fft2(U_in)
-    return np.fft.ifft2(U_fft * H_tf)
+    arg = 1.0 - (wavelength ** 2) * (FX ** 2 + FY ** 2)
+    # Handle evanescent waves: arg < 0 gives imaginary part
+    H = torch.exp(1j * k * prop_dist * torch.sqrt(arg.to(torch.complex64)))
 
+    # IFFT
+    output_fft = field_fft * H
+    output = torch.fft.ifft2(output_fft)
 
-def propagation_Fresnel(U_in, wavelength, dx, dz, dx_out=None):
-    """
-    Propagate field using Fresnel diffraction integral (single FFT).
-
-    Parameters
-    ----------
-    U_in : ndarray (H, W)
-    wavelength : float
-    dx : float or (dx, dy)
-    dz : float
-    dx_out : float or (dx, dy), optional
-        Output pixel pitch. Default: same as input.
-
-    Returns
-    -------
-    U_out : ndarray
-    """
-    if np.isscalar(dx):
-        dx_in = dy_in = dx
+    # Crop to original size if linear convolution was used
+    if linear_conv:
+        output = output[:, :, :H_in, :W_in]
     else:
-        dx_in, dy_in = dx
-    if dx_out is None:
-        dx_out_ = dy_out_ = dx_in
-        dy_out_ = dy_in
-    elif np.isscalar(dx_out):
-        dx_out_ = dy_out_ = dx_out
+        output = output
+
+    if squeeze_output:
+        output = output.squeeze(0).squeeze(0)
+
+    return output
+
+
+def propagation_ASM_3d(input_field, prop_dist, wavelength, pixel_size, device='cpu', linear_conv=True):
+    """Propagate 3D field using angular spectrum method.
+
+    Args:
+        input_field: Input complex field, shape (D, H, W) or (H, W)
+        prop_dist: Propagation distance (m)
+        wavelength: Wavelength (m)
+        pixel_size: Pixel size (m)
+        device: Device to use
+        linear_conv: Whether to use linear convolution
+
+    Returns:
+        torch.Tensor: Propagated field
+    """
+    # Treat as 2D propagation for each depth plane
+    if input_field.dim() == 3:
+        D, H, W = input_field.shape
+        outputs = []
+        for d in range(D):
+            out = propagation_ASM(input_field[d], prop_dist, wavelength, pixel_size, device, linear_conv)
+            outputs.append(out)
+        return torch.stack(outputs, dim=0)
     else:
-        dx_out_, dy_out_ = dx_out
-
-    H_in, W_in = U_in.shape
-    k = 2 * np.pi / wavelength
-    # Input chirp
-    x_in = (np.arange(W_in) - W_in // 2) * dx_in
-    y_in = (np.arange(H_in) - H_in // 2) * dy_in
-    X_in, Y_in = np.meshgrid(x_in, y_in)
-    chirp_in = np.exp(1j * k / (2 * dz) * (X_in**2 + Y_in**2))
-    # Output chirp
-    # Output size: determined by dx_out and desired FOV; keep same HxW for simplicity
-    H_out, W_out = H_in, W_in
-    x_out = (np.arange(W_out) - W_out // 2) * dx_out_
-    y_out = (np.arange(H_out) - H_out // 2) * dy_out_
-    X_out, Y_out = np.meshgrid(x_out, y_out)
-    chirp_out = np.exp(1j * k / (2 * dz) * (X_out**2 + Y_out**2))
-    # FFT of input * chirp_in
-    U_fft = np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(U_in * chirp_in)))
-    # Scale factor
-    prefactor = np.exp(1j * k * dz) / (1j * wavelength * dz)
-    # Frequency scaling: fx = X_out / (lam * dz) etc. handled implicitly via FFT sampling
-    # For simplicity, assume dx_out chosen so that sampling matches.
-    U_out = prefactor * dx_in * dy_in * chirp_out * U_fft
-    return np.fft.ifftshift(U_out)
-
-
-# ============================================================================
-# Convenience wrappers
-# ============================================================================
-
-def conv2_same(signal, kernel):
-    """2D convolution with 'same' output size (via FFT)."""
-    H_s, W_s = signal.shape
-    H_k, W_k = kernel.shape
-    H_pad = H_s + H_k - 1
-    W_pad = W_s + W_k - 1
-    S_fft = np.fft.fft2(signal, s=(H_pad, W_pad))
-    K_fft = np.fft.fft2(kernel, s=(H_pad, W_pad))
-    conv = np.fft.ifft2(S_fft * K_fft)
-    # Crop to 'same'
-    h_start = H_k // 2
-    w_start = W_k // 2
-    return conv[h_start:h_start + H_s, w_start:w_start + W_s]
+        return propagation_ASM(input_field, prop_dist, wavelength, pixel_size, device, linear_conv)
